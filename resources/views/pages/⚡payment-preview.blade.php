@@ -8,7 +8,9 @@ use Livewire\Component;
 use Voxyfy\AnadoluPay\Contracts\SupportsBinQuery;
 use Voxyfy\AnadoluPay\Contracts\SupportsCancellation;
 use Voxyfy\AnadoluPay\Contracts\SupportsInstallmentQuery;
+use Voxyfy\AnadoluPay\Contracts\SupportsPreAuthorization;
 use Voxyfy\AnadoluPay\Contracts\SupportsStatusQuery;
+use Voxyfy\AnadoluPay\DTO\CapturePaymentData;
 use Voxyfy\AnadoluPay\DTO\CardData;
 use Voxyfy\AnadoluPay\DTO\CreatePaymentData;
 use Voxyfy\AnadoluPay\DTO\RefundPaymentData;
@@ -57,6 +59,9 @@ new #[Layout('layouts.preview')] class extends Component
 
     public string $holderName = 'Test Kullanıcı';
 
+    /** Tutar tahsil edilmeden yalnızca bloke edilsin mi. */
+    public bool $preAuthorization = false;
+
     /** Hazır test kartı seçimi. */
     public string $preset = 'iyzico-success';
 
@@ -95,6 +100,39 @@ new #[Layout('layouts.preview')] class extends Component
 
         $this->statusOrderId = (string) $request->query('order', '');
         $this->opPaymentId = (string) $request->query('payment_id', '');
+
+        if ($this->hostedOnly()) {
+            $this->paymentModel = '3d_host';
+
+            // Stripe durumu sipariş numarasıyla değil kendi kimliğiyle sorgular.
+            if ($this->opPaymentId !== '') {
+                $this->statusOrderId = $this->opPaymentId;
+            }
+        }
+    }
+
+    /**
+     * Sağlayıcı kartı yalnızca kendi sayfasında mı alıyor?
+     *
+     * Stripe ham kart verisi kabul etmez. Kart alanları gizlenir ve
+     * ödeme modeli 3D Host olarak sabitlenir.
+     */
+    #[Computed]
+    public function hostedOnly(): bool
+    {
+        return $this->driver === 'stripe';
+    }
+
+    /**
+     * Sağlayıcı değişince ödeme modelini sağlayıcının sunduğuna çeker.
+     */
+    public function updatedDriver(): void
+    {
+        unset($this->hostedOnly);
+
+        if ($this->hostedOnly()) {
+            $this->paymentModel = '3d_host';
+        }
     }
 
     /**
@@ -229,7 +267,7 @@ new #[Layout('layouts.preview')] class extends Component
         try {
             $gateway = AnadoluPay::driver($this->driver);
         } catch (\Throwable) {
-            return ['status' => false, 'cancel' => false, 'bin' => false, 'installment' => false];
+            return ['status' => false, 'cancel' => false, 'bin' => false, 'installment' => false, 'preauth' => false];
         }
 
         return [
@@ -237,6 +275,7 @@ new #[Layout('layouts.preview')] class extends Component
             'cancel' => $gateway instanceof SupportsCancellation,
             'bin' => $gateway instanceof SupportsBinQuery,
             'installment' => $gateway instanceof SupportsInstallmentQuery,
+            'preauth' => $gateway instanceof SupportsPreAuthorization,
         ];
     }
 
@@ -368,6 +407,32 @@ new #[Layout('layouts.preview')] class extends Component
             return [
                 'success' => $response->success,
                 'refund_id' => $response->refundId,
+                'error' => $response->errorMessage,
+                'raw' => $response->raw,
+            ];
+        });
+    }
+
+    /**
+     * Ön provizyon kapama. Tutar verilmezse bloke edilen tutarın tamamı tahsil edilir.
+     */
+    public function capture(): void
+    {
+        $this->runOperation('Kapama', function ($gateway) {
+            if (! $gateway instanceof SupportsPreAuthorization) {
+                throw new \RuntimeException("'{$this->driver}' ön provizyon kapama sunmuyor.");
+            }
+
+            $response = $gateway->capture(new CapturePaymentData(
+                // Bankalar kapamayı sipariş numarasıyla, Stripe ödeme numarasıyla eşler.
+                orderId: $this->statusOrderId ?: $this->opPaymentId,
+                amount: $this->opAmount !== '' ? Money::fromDecimal($this->opAmount) : null,
+                metadata: $this->opPaymentId !== '' ? ['payment_intent' => $this->opPaymentId] : [],
+            ));
+
+            return [
+                'success' => $response->success,
+                'payment_id' => $response->paymentId,
                 'error' => $response->errorMessage,
                 'raw' => $response->raw,
             ];
@@ -706,14 +771,39 @@ new #[Layout('layouts.preview')] class extends Component
                         </div>
 
                         <flux:select wire:model.live="paymentModel" name="payment_model" label="Ödeme modeli">
-                            <flux:select.option value="3d">3D Secure — doğrulama sonrası ayrı provizyon</flux:select.option>
-                            <flux:select.option value="3d_pay">3D Pay — tek adımda</flux:select.option>
+                            @unless ($this->hostedOnly)
+                                <flux:select.option value="3d">3D Secure — doğrulama sonrası ayrı provizyon</flux:select.option>
+                                <flux:select.option value="3d_pay">3D Pay — tek adımda</flux:select.option>
+                            @endunless
                             <flux:select.option value="3d_host">3D Host — kart formu sağlayıcıda</flux:select.option>
-                            <flux:select.option value="regular">Non-secure — 3D yok</flux:select.option>
+                            @unless ($this->hostedOnly)
+                                <flux:select.option value="regular">Non-secure — 3D yok</flux:select.option>
+                            @endunless
                         </flux:select>
+
+                        @if ($this->capabilities['preauth'])
+                            <flux:checkbox
+                                wire:model="preAuthorization"
+                                name="pre_authorization"
+                                value="1"
+                                label="Ön provizyon"
+                                description="Tutar kartta bloke edilir, tahsilat aşağıdaki Kapama işlemiyle yapılır."
+                            />
+                        @endif
                     </div>
                 </section>
 
+                {{-- Kart alanları hiç basılmaz, böylece forma da girmezler. --}}
+                @if ($this->hostedOnly)
+                <section class="rounded-3xl border border-neutral-200/80 bg-white p-6 sm:p-8 dark:border-white/10 dark:bg-white/[0.02]">
+                    <h2 class="text-[11px] font-semibold tracking-[0.16em] text-neutral-400 uppercase">Kart</h2>
+                    <p class="mt-4 max-w-xl text-sm leading-relaxed text-neutral-500 dark:text-neutral-400">
+                        <strong class="font-semibold text-neutral-700 dark:text-neutral-200">{{ $driver }}</strong>
+                        kartı kendi ödeme sayfasında alır. Bu formdan kart bilgisi gönderilmez.
+                        Test kartı olarak <code class="font-mono text-[12px]">4242 4242 4242 4242</code> kullanılabilir.
+                    </p>
+                </section>
+                @else
                 <section class="rounded-3xl border border-neutral-200/80 bg-white p-6 sm:p-8 dark:border-white/10 dark:bg-white/[0.02]">
                     <div class="mb-6 flex items-baseline justify-between">
                         <h2 class="text-[11px] font-semibold tracking-[0.16em] text-neutral-400 uppercase">Kart</h2>
@@ -743,6 +833,7 @@ new #[Layout('layouts.preview')] class extends Component
                         <flux:input wire:model="holderName" name="holder_name" label="Kart sahibi" />
                     </div>
                 </section>
+                @endif
             </div>
 
             {{-- Sağ sütun: özet ve eylem --}}
@@ -768,7 +859,7 @@ new #[Layout('layouts.preview')] class extends Component
                         @foreach ([
                             'Sağlayıcı' => $driver,
                             'Model' => $paymentModel,
-                            'Kart' => $this->maskedCard,
+                            'Kart' => $this->hostedOnly ? 'sağlayıcı sayfasında' : $this->maskedCard,
                             'Kuruş' => $this->minorUnits !== null ? number_format($this->minorUnits) : '—',
                         ] as $label => $value)
                             <div class="flex items-center justify-between gap-6 px-6 py-3 sm:px-8">
@@ -899,7 +990,7 @@ new #[Layout('layouts.preview')] class extends Component
 
             <div class="mt-6 grid gap-4 sm:grid-cols-3">
                 <flux:input wire:model="opPaymentId" label="Ödeme numarası" placeholder="37192321" />
-                <flux:input wire:model="opAmount" label="İade tutarı" placeholder="boş = tam iade" />
+                <flux:input wire:model="opAmount" label="İade / kapama tutarı" placeholder="boş = tamamı" />
                 {{--
                     Açıklamayı `description` ile vermek alanın altında fazladan
                     bir satır açıp üç sütunlu ızgarayı bozuyordu; etiketin
@@ -927,6 +1018,13 @@ new #[Layout('layouts.preview')] class extends Component
                     </flux:button>
                 @endif
 
+                @if ($this->capabilities['preauth'])
+                    <flux:button type="button" wire:click="capture" wire:loading.attr="disabled" variant="filled">
+                        <span wire:loading.remove wire:target="capture">Kapama yap</span>
+                        <span wire:loading wire:target="capture">Kapatılıyor…</span>
+                    </flux:button>
+                @endif
+
                 @if ($this->capabilities['bin'])
                     <flux:button type="button" wire:click="binLookup" wire:loading.attr="disabled" variant="ghost">
                         <span wire:loading.remove wire:target="binLookup">BIN sorgula</span>
@@ -945,6 +1043,7 @@ new #[Layout('layouts.preview')] class extends Component
             @php
                 $eksik = collect([
                     'cancel' => 'iptal',
+                    'preauth' => 'ön provizyon ve kapama',
                     'bin' => 'BIN sorgusu',
                     'installment' => 'taksit sorgusu',
                 ])->reject(fn ($ad, $anahtar) => $this->capabilities[$anahtar])->values();

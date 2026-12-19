@@ -35,18 +35,24 @@ class PaymentTestController extends Controller
             'amount' => ['required', 'numeric', 'min:0.01'],
             'installment' => ['required', 'integer', 'min:1', 'max:12'],
             'payment_model' => ['required', 'string'],
-            'card_number' => ['required', 'string'],
-            'expire_month' => ['required', 'string'],
-            'expire_year' => ['required', 'string'],
-            'cvv' => ['required', 'string'],
+            // Stripe kartı kendi ödeme sayfasında alır. Bu yüzden kart alanları
+            // yalnızca diğer sağlayıcılarda zorunludur.
+            'card_number' => ['nullable', 'required_unless:driver,stripe', 'string'],
+            'expire_month' => ['nullable', 'required_unless:driver,stripe', 'string'],
+            'expire_year' => ['nullable', 'required_unless:driver,stripe', 'string'],
+            'cvv' => ['nullable', 'required_unless:driver,stripe', 'string'],
             'holder_name' => ['nullable', 'string'],
             'order_id' => ['nullable', 'string'],
+            'pre_authorization' => ['nullable', 'boolean'],
         ]);
 
         // Sipariş numarasını Volt bileşeni üretir; böylece kullanıcı
         // ödemeyi başlatmadan önce numarayı görebilir ve sonra durum
         // sorgusunda aynı numarayı kullanabilir.
         $orderId = $validated['order_id'] ?: AnadoluPay::orderId();
+
+        $stripe = $validated['driver'] === 'stripe';
+        $returnUrl = route('payment.callback', ['order' => $orderId]);
 
         $data = new CreatePaymentData(
             // Tutarı kuruş cinsinden taşımak float yuvarlama hatalarını önler.
@@ -71,9 +77,14 @@ class PaymentTestController extends Controller
              * gönderilmez ve oturum boş gelir. Sağlayıcı adı olmadan
              * dönüşü hangi driver'ın doğrulayacağı bilinemez.
              */
-            successUrl: route('payment.callback', ['driver' => $validated['driver'], 'order' => $orderId]),
-            failUrl: route('payment.callback', ['driver' => $validated['driver'], 'order' => $orderId]),
-            card: new CardData(
+            // Stripe oturum kimliğini dönüş adresindeki yer tutucuya kendisi yazar.
+            // Yer tutucu `route()` içinden geçirilmez çünkü süslü parantezler
+            // yüzde kodlanır ve Stripe onu tanımaz.
+            successUrl: $stripe ? $returnUrl.'&session_id={CHECKOUT_SESSION_ID}' : $returnUrl,
+            // Stripe iptal dönüşünde hiçbir veri göndermez. İptal olduğunu
+            // adresteki işaretten anlarız.
+            failUrl: $stripe ? $returnUrl.'&cancelled=1' : $returnUrl,
+            card: $stripe ? null : new CardData(
                 number: $validated['card_number'],
                 expireMonth: $validated['expire_month'],
                 expireYear: $validated['expire_year'],
@@ -83,6 +94,9 @@ class PaymentTestController extends Controller
             installment: (int) $validated['installment'],
             paymentModel: $validated['payment_model'],
             ip: $request->ip(),
+            // Kutu yalnız ön provizyon sunan sürücülerde basılır. İşaretlenmezse
+            // alan hiç gelmez ve ödeme eskisi gibi doğrudan tahsil edilir.
+            preAuthorization: $request->boolean('pre_authorization'),
         );
 
         // Dönüşte hangi siparişi doğruladığımızı bilmek için saklıyoruz.
@@ -91,7 +105,9 @@ class PaymentTestController extends Controller
                 'driver' => $validated['driver'],
                 'order_id' => $orderId,
                 'amount' => $validated['amount'],
+                'currency' => 'TRY',
                 'installment' => (int) $validated['installment'],
+                'payment_model' => $validated['payment_model'],
             ],
         ]);
 
@@ -132,8 +148,14 @@ class PaymentTestController extends Controller
             'driver' => $validated['driver'],
             'order_id' => $orderId,
             'amount' => $validated['amount'],
+            'currency' => 'TRY',
             'installment' => (int) $validated['installment'],
+            // Paket ödeme modelini dönüşten değil bu bağlamdan okur. Verilmezse
+            // klasik 3D sayıp provizyona gider.
+            'payment_model' => $validated['payment_model'],
             'code_for_hash' => $response->raw['code_for_hash'] ?? null,
+            // Stripe dönüş adresinde oturum kimliği gelmezse bu değer kullanılır.
+            'session_id' => $stripe ? $response->paymentId : null,
         ], now()->addMinutes(30));
 
         // Sadece yönlendirme URL'i döndüyse (Tosla 3D Host gibi) oraya git.
@@ -164,7 +186,16 @@ class PaymentTestController extends Controller
         $context = ($orderId !== null ? Cache::get("anadolupay:order:{$orderId}") : null)
             ?? session('payment_context', []);
 
-        $driver = $request->query('driver') ?? $context['driver'] ?? 'iyzico';
+        /*
+         * Sürücü adresten değil, ödeme başlatılırken saklanan bağlamdan
+         * gelir. Adresten okunsaydı dönüş, siparişin açıldığı sürücüden
+         * başkasıyla (örneğin her şeyi onaylayan `fake` ile) doğrulatılabilirdi.
+         */
+        $driver = $context['driver'] ?? null;
+
+        if (! is_string($driver) || $driver === '') {
+            return $this->result('bilinmiyor', 'Bu sipariş için saklanan ödeme bağlamı yok', false);
+        }
 
         /*
          * Yalnızca POST gövdesi: `all()` sorgu dizgisindeki `driver` ve
@@ -172,6 +203,25 @@ class PaymentTestController extends Controller
          * alanlar hash doğrulamasını bozardı.
          */
         $payload = $request->post();
+
+        if ($driver === 'stripe') {
+            if ($request->boolean('cancelled')) {
+                return $this->result(
+                    driver: $driver,
+                    message: 'Ödeme iptal edildi',
+                    success: false,
+                    detail: [
+                        'order_id' => $context['order_id'] ?? $orderId,
+                        'neden' => 'Stripe ödeme sayfasından ödeme yapılmadan dönüldü',
+                    ],
+                );
+            }
+
+            // Stripe dönüşü GET ile gelir ve gövde taşımaz. Oturum kimliği
+            // sorgu dizgisinden alınır. Paket bu değere güvenmez, oturumu
+            // Stripe sunucusundan okuyup tutarı ve siparişi karşılaştırır.
+            $payload = ['session_id' => $request->query('session_id') ?? $context['session_id'] ?? null];
+        }
 
         try {
             $result = AnadoluPay::driver($driver)->verify(new VerifyPaymentData(
@@ -182,15 +232,18 @@ class PaymentTestController extends Controller
                     // Oturum gelmediğinde sipariş numarası da adresten okunur.
                     'id' => $request->query('order') ?? $context['order_id'] ?? null,
                     'amount' => $context['amount'] ?? null,
-                    'currency' => 'TRY',
+                    'currency' => $context['currency'] ?? 'TRY',
                     'installment' => $context['installment'] ?? 1,
+                    'payment_model' => $context['payment_model'] ?? null,
                     'ip' => $request->ip(),
                     // Moka dönüş sonucunu yalnızca bu değerle okuyabilir.
                     'code_for_hash' => $context['code_for_hash'] ?? null,
                 ],
             ));
         } catch (InvalidSignatureException $e) {
-            return $this->result($driver, 'İmza doğrulanamadı', false, $payload, $e->context);
+            // Context sayfaya basılmaz. İmza ayrıntısı dışarı verilirse sahte
+            // dönüş hazırlamak isteyen birine yol gösterir.
+            return $this->result($driver, 'İmza doğrulanamadı', false, $payload);
         } catch (TransportException $e) {
             return $this->result(
                 $driver,

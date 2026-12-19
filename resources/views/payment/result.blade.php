@@ -115,6 +115,10 @@
         blokları tek tek kopyalamak yerine hepsini tek JSON veren bir düğme var.
     --}}
     @php
+        // @json ile aynı HEX bayrakları kullanılır. Yük bankadan değil tarayıcıdan geldiği
+        // için `</script>` içeren bir alan etiketi kapatabilirdi. @json kullanılmadı
+        // çünkü ek bayrak verilince varsayılanlarını bırakıyor ve dizi içindeki
+        // virgülleri argüman ayırıcı sanıyor.
         $rapor = json_encode([
             'driver' => $driver,
             'success' => $success,
@@ -122,7 +126,7 @@
             'detail' => $detail ?: null,
             'payload' => $payload ?: null,
             'raw' => $raw ?: null,
-        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     @endphp
 
     <div class="toolbar">

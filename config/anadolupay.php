@@ -18,6 +18,7 @@ use Voxyfy\AnadoluPay\Gateways\Provider\ParamGateway;
 use Voxyfy\AnadoluPay\Gateways\Provider\ParatikaGateway;
 use Voxyfy\AnadoluPay\Gateways\Provider\PaycellGateway;
 use Voxyfy\AnadoluPay\Gateways\Provider\PayTrGateway;
+use Voxyfy\AnadoluPay\Gateways\Provider\StripeGateway;
 use Voxyfy\AnadoluPay\Gateways\Provider\TamiGateway;
 use Voxyfy\AnadoluPay\Gateways\Provider\ToslaGateway;
 
@@ -117,6 +118,21 @@ return [
 
     'events' => [
         'enabled' => env('ANADOLUPAY_EVENTS', true),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Webhook
+    |--------------------------------------------------------------------------
+    |
+    | /anadolupay/webhook/{driver} rotasına uygulanan middleware listesi.
+    | Rota kimlik doğrulaması gerektirmez; imzasız sürücülerde her istek
+    | bankaya bir sorgu tetiklediği için hız sınırı varsayılan olarak açıktır.
+    |
+    */
+
+    'webhook' => [
+        'middleware' => ['throttle:60,1'],
     ],
 
     /*
@@ -686,6 +702,20 @@ return [
             'endpoints' => [
                 // Test: https://sandbox-paymentapi.tami.com.tr
                 'payment_api' => env('TAMI_PAYMENT_API', 'https://paymentapi.tami.com.tr'),
+            ],
+        ],
+
+        'stripe' => [
+            'gateway' => StripeGateway::class,
+            // Test modu anahtar önekinden (sk_test_) anlaşılır ve ayrı test ucu yoktur.
+            'secret_key' => env('STRIPE_SECRET_KEY'),
+            'extra' => [
+                'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),
+                'api_version' => env('STRIPE_API_VERSION', '2024-06-20'),
+                'webhook_tolerance' => (int) env('STRIPE_WEBHOOK_TOLERANCE', 300),
+            ],
+            'endpoints' => [
+                'payment_api' => env('STRIPE_API_URL', 'https://api.stripe.com'),
             ],
         ],
 
